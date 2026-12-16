@@ -57,6 +57,23 @@ jobs:
               python3 -m pip install --no-cache-dir uv==0.9.18; \
               uv pip install --system --override /tmp/constraints "ray[serve,llm]==${RAY_VERSION}"; \
               sha256sum --check --quiet /tmp/vllm.sha; rm /tmp/vllm.sha /tmp/constraints
+          RUN python3 - <<'PYTHON'
+          from importlib.metadata import distribution
+          from pathlib import Path
+          vllm = Path(distribution("vllm").locate_file("vllm"))
+          ray = Path(distribution("ray").locate_file("ray/llm"))
+          # vLLM 0.33+ moved FrontendArgs. Keep older backports unchanged.
+          if not (vllm / "entrypoints/launchers/cli_args.py").exists():
+              if not (vllm / "entrypoints/common/cli_args.py").is_file():
+                  raise RuntimeError("Unknown vLLM CLI layout")
+              for path in ray.rglob("*.py"):
+                  source = path.read_text()
+                  patched = source.replace("vllm.entrypoints.launchers.cli_args",
+                                           "vllm.entrypoints.common.cli_args")
+                  if patched != source:
+                      print("Updating Ray import in", path)
+                      path.write_text(patched)
+          PYTHON
           ENTRYPOINT []
           CMD ["bash"]
           DOCKER
@@ -66,6 +83,9 @@ jobs:
           from ray.serve.llm import build_openai_app, build_pd_openai_app
           from ray.llm._internal.serve.core.ingress import builder
           from ray.llm._internal.serve.serving_patterns.prefill_decode import builder as pd_builder
+          # The PD builder loads this lazily in LLMConfig.get_engine_config().
+          from ray.llm._internal.serve.engines.vllm import vllm_models
+          assert vllm_models.FrontendArgs is not None
           from importlib.metadata import requires
           from packaging.requirements import Requirement
           for raw in requires("vllm") or []:
