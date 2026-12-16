@@ -62,17 +62,24 @@ jobs:
           from pathlib import Path
           vllm = Path(distribution("vllm").locate_file("vllm"))
           ray = Path(distribution("ray").locate_file("ray/llm"))
-          # vLLM 0.33+ moved FrontendArgs. Keep older backports unchanged.
-          if not (vllm / "entrypoints/launchers/cli_args.py").exists():
-              if not (vllm / "entrypoints/common/cli_args.py").is_file():
-                  raise RuntimeError("Unknown vLLM CLI layout")
-              for path in ray.rglob("*.py"):
-                  source = path.read_text()
-                  patched = source.replace("vllm.entrypoints.launchers.cli_args",
-                                           "vllm.entrypoints.common.cli_args")
-                  if patched != source:
-                      print("Updating Ray import in", path)
-                      path.write_text(patched)
+          moves = {
+              "entrypoints.launchers.cli_args": "entrypoints.common.cli_args",
+              "entrypoints.chat_utils": "renderers.chat_utils",
+          }
+          def exists(module):
+              path = vllm.joinpath(*module.split("."))
+              return path.with_suffix(".py").is_file() or (path / "__init__.py").is_file()
+          for path in ray.rglob("*.py"):
+              source = patched = path.read_text()
+              for old, new in moves.items():
+                  prefix = f"from vllm.{old} import "
+                  if prefix in patched and not exists(old):
+                      if not exists(new):
+                          raise RuntimeError(f"No replacement for {old} in {path}")
+                      patched = patched.replace(prefix, f"from vllm.{new} import ")
+              if patched != source:
+                  print("Updating Ray imports in", path)
+                  path.write_text(patched)
           PYTHON
           ENTRYPOINT []
           CMD ["bash"]
@@ -86,6 +93,44 @@ jobs:
           # The PD builder loads this lazily in LLMConfig.get_engine_config().
           from ray.llm._internal.serve.engines.vllm import vllm_models
           assert vllm_models.FrontendArgs is not None
+          import ast
+          from importlib import import_module
+          from importlib.metadata import distribution
+          from inspect import signature
+          from pathlib import Path
+          from ray.llm._internal.serve.engines.vllm import vllm_engine
+          from ray.llm._internal.serve.routing_policies.kv_aware.vllm import tokenizer
+          from ray.llm._internal.serve.engines.vllm.kv_transfer import nixl as ray_nixl
+          root = Path(distribution("ray").locate_file("ray/llm/_internal"))
+          symbols = set()
+          for path in (root / "serve").rglob("*.py"):
+              if "tests" in path.parts:
+                  continue
+              for node in ast.walk(ast.parse(path.read_text())):
+                  if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "vllm":
+                      symbols.update((node.module, alias.name) for alias in node.names)
+          for module, name in sorted(symbols):
+              getattr(import_module(module), name)
+          print("Verified Ray Serve vLLM imports:", len(symbols))
+          from vllm.renderers.chat_utils import parse_chat_messages_async
+          from vllm.entrypoints.openai.api_server import build_app, init_app_state
+          from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+          from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+          from vllm.v1.engine.async_llm import AsyncLLM
+          from vllm import envs
+          signature(parse_chat_messages_async).bind([], None, content_format="string")
+          signature(tokenizer.load_chat_template).bind(None)
+          signature(build_app).bind(None, supported_tasks=("generate",), model_config=None)
+          signature(init_app_state).bind(None, state=None, args=None, supported_tasks=("generate",))
+          signature(AsyncLLM).bind(vllm_config=None, executor_class=None, log_requests=False,
+                                   log_stats=False, stat_loggers=None)
+          signature(OpenAIServingChat.create_chat_completion).bind(None, None, raw_request=None)
+          signature(OpenAIServingCompletion.create_completion).bind(None, None, raw_request=None)
+          signature(tokenizer.OnlineRenderer.render_chat).bind(None, None, skip_mm_cache=True)
+          signature(tokenizer.OnlineRenderer.preprocess_completion).bind(
+              None, None, prompt_input=None, prompt_embeds=None, skip_mm_cache=True)
+          for key in ("VLLM_NIXL_SIDE_CHANNEL_HOST", "VLLM_NIXL_SIDE_CHANNEL_PORT"):
+              assert key in envs.environment_variables, key
           from importlib.metadata import requires
           from packaging.requirements import Requirement
           for raw in requires("vllm") or []:
